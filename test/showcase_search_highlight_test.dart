@@ -1,5 +1,4 @@
 import 'package:data_grid/data_grid.dart';
-import 'package:data_grid/src/showcase/data_grid_showcase_screen.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -77,12 +76,12 @@ void main() {
             return false;
           }
 
-          return _containsHighlight(span, const Color(0xFFFFF3B0));
+          return _containsHighlight(span, const Color(0xFFFFE066));
         }).first,
       );
 
       expect(
-        _containsHighlight(regionText.text, const Color(0xFFFFF3B0)),
+        _containsHighlight(regionText.text, const Color(0xFFFFE066)),
         isTrue,
       );
     },

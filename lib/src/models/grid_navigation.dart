@@ -7,6 +7,7 @@ class DataGridNavigationConfig {
     this.autoSelectInputOnFocus = false,
     this.rowSelectFocusColumnId,
     this.captureTabNavigation = true,
+    this.typeToGoNavigation = true,
   });
 
   /// Enables arrow/page/tab navigation inside the grid.
@@ -23,6 +24,9 @@ class DataGridNavigationConfig {
 
   /// When true, tab and shift-tab remain inside the grid editing model.
   final bool captureTabNavigation;
+
+  /// When true, typing printable text focuses the next matching row.
+  final bool typeToGoNavigation;
 }
 
 /// Identifies a logical row/column target that should receive focus.

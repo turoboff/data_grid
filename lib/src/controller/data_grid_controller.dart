@@ -9,9 +9,15 @@ class DataGridController<T> extends ChangeNotifier {
     : _options = options ?? const DataGridOptions();
 
   DataGridOptions _options;
+  int _columnRevision = 0;
+
+  /// Changes only when the user adjusts the persisted column layout.
+  int get columnRevision => _columnRevision;
+
   final Set<Object> _selectedRowKeys = <Object>{};
   final Map<String, double> _columnWidths = <String, double>{};
   final Map<Object, double> _rowHeights = <Object, double>{};
+  final Map<String, bool> _defaultHidden = {};
   final Set<String> _hiddenColumnIds = <String>{};
   List<String> _orderedColumnIds = <String>[];
   Object? _focusedRowKey;
@@ -21,6 +27,7 @@ class DataGridController<T> extends ChangeNotifier {
   Object? _editingRowKey;
   String? _editingColumnId;
   VoidCallback? _ensureFocusedCellVisibleCallback;
+  VoidCallback? _requestFocusCallback;
   bool Function(int rowDelta, int columnDelta)? _moveFocusCallback;
 
   /// Current pagination and sorting options.
@@ -65,9 +72,14 @@ class DataGridController<T> extends ChangeNotifier {
   /// Seeds controller-managed column state from the current column list.
   void initializeColumns(List<DataGridColumn<T>> columns) {
     for (final DataGridColumn<T> column in columns) {
+      final bool? previous = _defaultHidden[column.id];
+      _defaultHidden[column.id] = column.hidden;
       _columnWidths.putIfAbsent(column.id, () => column.width);
+      if (previous == column.hidden) continue;
       if (column.hidden) {
         _hiddenColumnIds.add(column.id);
+      } else if (previous != null) {
+        _hiddenColumnIds.remove(column.id);
       }
     }
     if (_orderedColumnIds.isEmpty) {
@@ -110,7 +122,7 @@ class DataGridController<T> extends ChangeNotifier {
     return DataGridStoredState(
       hiddenColumns: _hiddenColumnIds.toList(),
       orderedColumns: _orderedColumnIds,
-      columnWidths: _columnWidths,
+      columnWidths: columnWidths,
       sortSpecs: persistSort ? _options.sortSpecs : const <DataGridSortSpec>[],
     );
   }
@@ -187,6 +199,7 @@ class DataGridController<T> extends ChangeNotifier {
   ) {
     final double current = _columnWidths[columnId] ?? minWidth;
     _columnWidths[columnId] = (current + delta).clamp(minWidth, maxWidth);
+    _columnRevision++;
     notifyListeners();
   }
 
@@ -236,11 +249,16 @@ class DataGridController<T> extends ChangeNotifier {
   /// Wires view callbacks that require widget context or scrolling state.
   void attachView({
     VoidCallback? ensureFocusedCellVisible,
+    VoidCallback? requestFocus,
     bool Function(int rowDelta, int columnDelta)? moveFocus,
   }) {
     _ensureFocusedCellVisibleCallback = ensureFocusedCellVisible;
+    _requestFocusCallback = requestFocus;
     _moveFocusCallback = moveFocus;
   }
+
+  /// Returns keyboard input to the attached grid without clearing its cell.
+  void requestFocus() => _requestFocusCallback?.call();
 
   /// Sets the currently focused cell.
   void focusCell({
@@ -317,6 +335,7 @@ class DataGridController<T> extends ChangeNotifier {
       ..clear()
       ..addAll(hiddenColumnIds);
     _orderedColumnIds = List<String>.of(orderedColumnIds);
+    _columnRevision++;
     notifyListeners();
   }
 
@@ -340,6 +359,7 @@ class DataGridController<T> extends ChangeNotifier {
               MapEntry<String, double>(column.id, column.width),
         ),
       );
+    _columnRevision++;
     notifyListeners();
   }
 }

@@ -43,11 +43,11 @@ final class DataGridCalculations {
     if (options.paginationMode == DataGridPaginationMode.server) {
       return rows;
     }
-    final List<T> sorted = List<T>.of(rows);
     final List<DataGridSortSpec> specs = options.sortSpecs;
     if (specs.isEmpty) {
-      return sorted;
+      return rows;
     }
+    final List<T> sorted = List<T>.of(rows);
     final Map<String, DataGridColumn<T>> columnsById =
         <String, DataGridColumn<T>>{
           for (final DataGridColumn<T> column in columns) column.id: column,
@@ -84,7 +84,7 @@ final class DataGridCalculations {
     final int page = options.page.clamp(1, totalPages);
     final int start = (page - 1) * options.pageSize;
     final int end = math.min(start + options.pageSize, rows.length);
-    return rows.sublist(start, end);
+    return start == 0 && end == rows.length ? rows : rows.sublist(start, end);
   }
 
   /// Returns the total rows represented by the current dataset.
@@ -109,8 +109,7 @@ final class DataGridCalculations {
   static String sortSignature(List<DataGridSortSpec> specs) {
     return specs
         .map(
-          (DataGridSortSpec spec) =>
-              '${spec.columnId}:${spec.direction.name}',
+          (DataGridSortSpec spec) => '${spec.columnId}:${spec.direction.name}',
         )
         .join('|');
   }

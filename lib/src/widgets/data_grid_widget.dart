@@ -15,6 +15,24 @@ import '../models/models.dart';
 import '../persistence/data_grid_persistence.dart';
 import '../theme/data_grid_theme.dart';
 
+/// Localized copy for the column visibility and ordering dialog.
+class DataGridSettingsLabels {
+  const DataGridSettingsLabels({
+    required this.title,
+    required this.visibleCount,
+    required this.hint,
+    required this.requiredColumn,
+    required this.reset,
+    required this.apply,
+  });
+  final String title;
+  final String Function(int visible, int total) visibleCount;
+  final String hint;
+  final String requiredColumn;
+  final String reset;
+  final String apply;
+}
+
 /// Reusable data grid widget with sorting, paging, selection, and inline editing.
 class DataGrid<T> extends StatefulWidget {
   /// Creates a configurable grid for a row model.
@@ -36,14 +54,19 @@ class DataGrid<T> extends StatefulWidget {
     this.multiSort = true,
     this.persistSort = false,
     this.showFooter = true,
+    this.settingsHeaderColumnId,
+    this.settingsLabels,
     this.showSelectedCount = false,
     this.loading = false,
+    this.emptyMessage = 'No rows to display',
+    this.retryLabel = 'Retry',
     this.totalRowCount,
     this.height,
     this.summaryValues,
     this.extraTopValues,
     this.extraBottomValues,
     this.rowColorBuilder,
+    this.groupConfig,
     this.onOptionsChanged,
     this.onSelectionChanged,
     this.onRowTap,
@@ -54,6 +77,10 @@ class DataGrid<T> extends StatefulWidget {
     this.onEditCommit,
     this.onEditCancel,
     this.onEditClear,
+    this.onTypeToGoMiss,
+    this.onRetry,
+    this.onEndReached,
+    this.endReachedThreshold = 480,
   });
 
   /// Ordered column definitions rendered by the grid.
@@ -104,11 +131,21 @@ class DataGrid<T> extends StatefulWidget {
   /// Shows the footer with pagination and settings controls.
   final bool showFooter;
 
+  /// Presents settings in a wide header instead of covering the last data row.
+  final String? settingsHeaderColumnId;
+  final DataGridSettingsLabels? settingsLabels;
+
   /// Shows the selected row count inside the footer.
   final bool showSelectedCount;
 
   /// Displays loading affordances and temporarily disables footer paging.
   final bool loading;
+
+  /// Message displayed in the body when the current row set is empty.
+  final String emptyMessage;
+
+  /// Label for the empty-state retry button.
+  final String retryLabel;
 
   /// Total rows represented by the current server page.
   final int? totalRowCount;
@@ -127,6 +164,9 @@ class DataGrid<T> extends StatefulWidget {
 
   /// Optional row color resolver for custom business-state styling.
   final DataGridRowColorBuilder<T>? rowColorBuilder;
+
+  /// Optional expandable grouping configuration.
+  final DataGridGroupConfig<T>? groupConfig;
 
   /// Notifies listeners when pagination or sorting options change.
   final ValueChanged<DataGridOptions>? onOptionsChanged;
@@ -158,6 +198,19 @@ class DataGrid<T> extends StatefulWidget {
   /// Called when the current inline editor requests a clear action.
   final VoidCallback? onEditClear;
 
+  /// Called when type-to-go cannot find a match in the rows currently loaded.
+  final FutureOr<bool> Function(DataGridTypeToGoMiss<T> payload)?
+  onTypeToGoMiss;
+
+  /// Called from the empty-state retry button when provided.
+  final FutureOr<void> Function()? onRetry;
+
+  /// Called when the vertical scroll position reaches the bottom threshold.
+  final FutureOr<void> Function()? onEndReached;
+
+  /// Remaining scroll extent in logical pixels that triggers [onEndReached].
+  final double endReachedThreshold;
+
   @override
   State<DataGrid<T>> createState() => _DataGridState<T>();
 }
@@ -174,6 +227,8 @@ class _DataGridState<T> extends State<DataGrid<T>> {
   bool _hydrated = false;
   String _lastSortSignature = '';
   int _lastPageSize = 20;
+  late DataGridOptions _lastOptions;
+  late int _columnRevision;
   double _lastViewportWidth = 0;
   bool _hadGridFocusWithin = false;
   Object? _editingRowKey;
@@ -186,31 +241,47 @@ class _DataGridState<T> extends State<DataGrid<T>> {
   bool _isCommittingEdit = false;
   bool _isScrollActive = false;
   Timer? _scrollIdleTimer;
+  Timer? _typeToGoResetTimer;
+  String _typeToGoQuery = '';
+  Object? _typeToGoHighlightRowKey;
+  String? _typeToGoHighlightColumnId;
+  String _typeToGoHighlightQuery = '';
+  int _typeToGoHighlightTick = 0;
   List<T>? _cachedSortedRows;
   List<T>? _cachedVisibleRows;
   int? _cachedTotalRows;
+  int? _lastEndReachedRowCount;
+  final Set<Object> _collapsedGroupKeys = <Object>{};
+  static const Duration _typeToGoResetDelay = Duration(milliseconds: 1200);
+  static const Duration _filterScrollDuration = Duration(milliseconds: 220);
+  static const Curve _filterScrollCurve = Curves.easeOutCubic;
+  static const double _horizontalScrollbarReserveExtent = 12;
 
   DataGridSelectionConfig<T> get _selectionConfig =>
-      widget.selectionConfig ??
-      const DataGridSelectionConfig<dynamic>() as DataGridSelectionConfig<T>;
+      widget.selectionConfig ?? DataGridSelectionConfig<T>();
 
   @override
   void initState() {
     super.initState();
     widget.controller.initializeColumns(widget.columns);
     widget.controller.attachView(
+      requestFocus: _requestGridFocus,
       ensureFocusedCellVisible: _ensureFocusedCellVisible,
       moveFocus: _moveFocusByDeltas,
     );
+    _lastOptions = widget.controller.options;
+    _columnRevision = widget.controller.columnRevision;
     _lastSortSignature = _sortSignature(widget.controller.options.sortSpecs);
     _lastPageSize = widget.controller.options.pageSize;
     widget.controller.addListener(_onControllerChanged);
     _horizontalController.addListener(_handleScrollActivity);
     _verticalController.addListener(_handleScrollActivity);
+    _verticalController.addListener(_handleEndReached);
     _verticalController.addListener(_syncFixedColumnScroll);
     _gridFocusNode.addListener(_handleGridFocusChange);
     unawaited(_hydratePersistence());
     WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
       _ensureFocusableCellSelected();
       if (widget.navigationConfig.autoFocus) {
         _focusInitialCell();
@@ -223,9 +294,16 @@ class _DataGridState<T> extends State<DataGrid<T>> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.controller != widget.controller) {
       oldWidget.controller.removeListener(_onControllerChanged);
+      oldWidget.controller.attachView();
+      _lastOptions = widget.controller.options;
+      _columnRevision = widget.controller.columnRevision;
+      _lastSortSignature = _sortSignature(_lastOptions.sortSpecs);
+      _lastPageSize = _lastOptions.pageSize;
+      _invalidateRowCaches();
       widget.controller.initializeColumns(widget.columns);
       widget.controller.addListener(_onControllerChanged);
       widget.controller.attachView(
+        requestFocus: _requestGridFocus,
         ensureFocusedCellVisible: _ensureFocusedCellVisible,
         moveFocus: _moveFocusByDeltas,
       );
@@ -233,21 +311,36 @@ class _DataGridState<T> extends State<DataGrid<T>> {
     if (oldWidget.columns != widget.columns) {
       widget.controller.initializeColumns(widget.columns);
     }
-    if (oldWidget.rows != widget.rows ||
+    final bool rowsChanged =
+        oldWidget.rows != widget.rows || oldWidget.rowKey != widget.rowKey;
+    if (rowsChanged ||
         oldWidget.columns != widget.columns ||
         oldWidget.rowKey != widget.rowKey) {
       _invalidateRowCaches();
+    }
+    if (rowsChanged) {
+      if (widget.rows.length < oldWidget.rows.length ||
+          widget.rows.isEmpty ||
+          (oldWidget.rows.isNotEmpty &&
+              widget.rowKey(widget.rows.first) !=
+                  oldWidget.rowKey(oldWidget.rows.first))) {
+        _lastEndReachedRowCount = null;
+      }
+      _restoreScrollAfterRowsChange(oldWidget);
     }
   }
 
   @override
   void dispose() {
     widget.controller.removeListener(_onControllerChanged);
+    widget.controller.attachView();
     _horizontalController.removeListener(_handleScrollActivity);
     _verticalController.removeListener(_handleScrollActivity);
+    _verticalController.removeListener(_handleEndReached);
     _verticalController.removeListener(_syncFixedColumnScroll);
     _gridFocusNode.removeListener(_handleGridFocusChange);
     _scrollIdleTimer?.cancel();
+    _typeToGoResetTimer?.cancel();
     _horizontalController.dispose();
     _verticalController.dispose();
     _fixedVerticalController.dispose();
@@ -293,7 +386,12 @@ class _DataGridState<T> extends State<DataGrid<T>> {
   }
 
   void _onControllerChanged() {
-    _invalidateRowCaches();
+    final columnsChanged = _columnRevision != widget.controller.columnRevision;
+    _columnRevision = widget.controller.columnRevision;
+    if (!identical(_lastOptions, widget.controller.options)) {
+      _lastOptions = widget.controller.options;
+      _invalidateRowCaches();
+    }
     final String sortSignature = _sortSignature(
       widget.controller.options.sortSpecs,
     );
@@ -302,12 +400,18 @@ class _DataGridState<T> extends State<DataGrid<T>> {
         widget.controller.options.pageSize != _lastPageSize;
     _lastSortSignature = sortSignature;
     _lastPageSize = widget.controller.options.pageSize;
-    if (sortChanged || pageSizeChanged) {
+    final bool growingFirstPage =
+        widget.onEndReached != null &&
+        widget.controller.options.page == 1 &&
+        widget.controller.options.pageSize >= widget.rows.length;
+    if (sortChanged || (pageSizeChanged && !growingFirstPage)) {
       _restoreFocusAfterTableChange();
     }
     widget.onOptionsChanged?.call(widget.controller.options);
     widget.onSelectionChanged?.call(widget.controller.selectedRowKeys);
-    unawaited(_persistState());
+    if (columnsChanged || (widget.persistSort && sortChanged)) {
+      unawaited(_persistState());
+    }
     if (mounted) {
       setState(() {});
     }
@@ -328,6 +432,14 @@ class _DataGridState<T> extends State<DataGrid<T>> {
   double get _headerHeight => _themeData.headerHeight(widget.density);
 
   double get _defaultRowHeight => _themeData.rowHeight(widget.density);
+
+  double get _supplementaryRowHeight => switch (widget.density) {
+    DataGridDensity.compact => 22,
+    DataGridDensity.standard => 28,
+    DataGridDensity.comfortable => 40,
+  };
+
+  double get _summaryRowHeight => _defaultRowHeight;
 
   double get _checkboxColumnWidth => _themeData.selectionColumnWidth;
 
@@ -395,6 +507,8 @@ class _DataGridState<T> extends State<DataGrid<T>> {
   }
 
   bool get _hasCustomRowHeights => widget.controller.rowHeights.isNotEmpty;
+
+  bool get _isGrouped => widget.groupConfig != null;
 
   double get _tableWidth => _orderedVisibleColumns.fold<double>(
     0,
@@ -931,15 +1045,9 @@ class _DataGridState<T> extends State<DataGrid<T>> {
     widget.controller.goToPage(clampedPage);
     if (nextRowKey != null) {
       final String nextColumnId = _orderedVisibleColumns[safeColumn].id;
-      widget.controller.setFocus(rowKey: nextRowKey, columnId: nextColumnId);
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!mounted) {
-          return;
-        }
-        widget.controller.setFocus(rowKey: nextRowKey, columnId: nextColumnId);
-        _jumpTableToRowOffset(safeRowIndex);
-        _requestGridFocus();
-      });
+      _activateFocusTarget(
+        DataGridFocusTarget(rowKey: nextRowKey, columnId: nextColumnId),
+      );
       return;
     }
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -1366,6 +1474,165 @@ class _DataGridState<T> extends State<DataGrid<T>> {
     );
   }
 
+  bool _handleTypeToGo(KeyEvent event) {
+    if (!widget.navigationConfig.typeToGoNavigation ||
+        _editingRowKey != null ||
+        _editingColumnId != null ||
+        _orderedVisibleColumns.isEmpty) {
+      return false;
+    }
+    final String? character = event.character;
+    if (character == null ||
+        character.trim().isEmpty ||
+        character.runes.length != 1 ||
+        HardwareKeyboard.instance.isControlPressed ||
+        HardwareKeyboard.instance.isMetaPressed ||
+        HardwareKeyboard.instance.isAltPressed) {
+      return false;
+    }
+
+    final String nextQuery = (_typeToGoQuery + character).toLowerCase();
+    if (_focusTypeToGoMatch(nextQuery)) {
+      _setTypeToGoQuery(nextQuery);
+      return true;
+    }
+
+    final String singleCharacterQuery = character.toLowerCase();
+    if (widget.onTypeToGoMiss == null &&
+        _typeToGoQuery.isNotEmpty &&
+        _focusTypeToGoMatch(singleCharacterQuery)) {
+      _setTypeToGoQuery(singleCharacterQuery);
+      return true;
+    }
+    _setTypeToGoQuery(nextQuery);
+    _requestTypeToGoMoreRows(nextQuery);
+    return true;
+  }
+
+  void _requestTypeToGoMoreRows(String query) {
+    final FutureOr<bool> Function(DataGridTypeToGoMiss<T> payload)? callback =
+        widget.onTypeToGoMiss;
+    if (callback == null) {
+      return;
+    }
+    final FutureOr<bool> result = callback(
+      DataGridTypeToGoMiss<T>(query: query, columns: _orderedVisibleColumns),
+    );
+    if (result is Future<bool>) {
+      unawaited(
+        result.then((bool loadedMoreRows) {
+          if (!mounted || !loadedMoreRows || _typeToGoQuery != query) {
+            return;
+          }
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (!mounted || _typeToGoQuery != query) {
+              return;
+            }
+            _focusTypeToGoMatch(query);
+          });
+        }),
+      );
+      return;
+    }
+    if (result && mounted && _typeToGoQuery == query) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || _typeToGoQuery != query) {
+          return;
+        }
+        _focusTypeToGoMatch(query);
+      });
+    }
+  }
+
+  void _setTypeToGoQuery(String query) {
+    _typeToGoQuery = query;
+    _typeToGoResetTimer?.cancel();
+    _typeToGoResetTimer = Timer(_typeToGoResetDelay, () {
+      _typeToGoQuery = '';
+      if (mounted) {
+        setState(() {
+          _typeToGoHighlightRowKey = null;
+          _typeToGoHighlightColumnId = null;
+          _typeToGoHighlightQuery = '';
+        });
+      }
+    });
+  }
+
+  bool _focusTypeToGoMatch(String query) {
+    if (query.isEmpty) {
+      return false;
+    }
+    final List<T> candidateRows =
+        widget.controller.options.paginationMode == DataGridPaginationMode.local
+        ? _sortedRows
+        : _visibleRows;
+    if (candidateRows.isEmpty) {
+      return false;
+    }
+    final Object? focusedRowKey = widget.controller.focusedRowKey;
+    final int focusedIndex = focusedRowKey == null
+        ? -1
+        : candidateRows.indexWhere(
+            (T row) => widget.rowKey(row) == focusedRowKey,
+          );
+    final int firstIndex = query.length == 1
+        ? (focusedIndex + 1) % candidateRows.length
+        : math.max(focusedIndex, 0);
+    final columns = _orderedVisibleColumns;
+    for (int offset = 0; offset < candidateRows.length; offset += 1) {
+      final int rowIndex = (firstIndex + offset) % candidateRows.length;
+      for (
+        int columnIndex = 0;
+        columnIndex < columns.length;
+        columnIndex += 1
+      ) {
+        final DataGridColumn<T> column = columns[columnIndex];
+        final String value = _typeToGoCellText(candidateRows[rowIndex], column);
+        if (value.toLowerCase().startsWith(query)) {
+          _focusTypeToGoRow(rowIndex, columnIndex, query);
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  String _typeToGoCellText(T row, DataGridColumn<T> column) {
+    return column.typeToGoText?.call(row) ??
+        column.editorText?.call(row) ??
+        column.sortValue?.call(row)?.toString() ??
+        '';
+  }
+
+  void _focusTypeToGoRow(int rowIndex, int columnIndex, String query) {
+    final List<T> candidateRows =
+        widget.controller.options.paginationMode == DataGridPaginationMode.local
+        ? _sortedRows
+        : _visibleRows;
+    final Object rowKey = widget.rowKey(candidateRows[rowIndex]);
+    final String columnId = _orderedVisibleColumns[columnIndex].id;
+    setState(() {
+      _typeToGoHighlightRowKey = rowKey;
+      _typeToGoHighlightColumnId = columnId;
+      _typeToGoHighlightQuery = query;
+      _typeToGoHighlightTick += 1;
+    });
+    if (widget.controller.options.paginationMode ==
+        DataGridPaginationMode.local) {
+      final int pageSize = widget.controller.options.pageSize;
+      final int page = (rowIndex ~/ pageSize) + 1;
+      _moveToPage(
+        page,
+        targetRowIndex: rowIndex % pageSize,
+        targetColumnIndex: columnIndex,
+      );
+      return;
+    }
+    _focusCellAt(rowIndex, columnIndex);
+    _ensureFocusedCellVisible();
+  }
+
   Future<void> _handleEditableCellActivation(
     int visibleRowIndex,
     int columnIndex,
@@ -1563,6 +1830,29 @@ class _DataGridState<T> extends State<DataGrid<T>> {
     });
   }
 
+  void _handleEndReached() {
+    final FutureOr<void> Function()? onEndReached = widget.onEndReached;
+    if (onEndReached == null ||
+        widget.loading ||
+        !_verticalController.hasClients) {
+      return;
+    }
+    final ScrollPosition position = _verticalController.position;
+    if (position.maxScrollExtent <= 0 ||
+        position.extentAfter > widget.endReachedThreshold) {
+      return;
+    }
+    final int rowCount = widget.rows.length;
+    if (_lastEndReachedRowCount == rowCount) {
+      return;
+    }
+    _lastEndReachedRowCount = rowCount;
+    final FutureOr<void> result = onEndReached();
+    if (result is Future<void>) {
+      unawaited(result);
+    }
+  }
+
   void _jumpTableToTop() {
     if (_verticalController.hasClients) {
       _verticalController.jumpTo(0);
@@ -1570,6 +1860,122 @@ class _DataGridState<T> extends State<DataGrid<T>> {
     if (_fixedVerticalController.hasClients) {
       _fixedVerticalController.jumpTo(0);
     }
+  }
+
+  Future<void> _animateVerticalTo(double offset) async {
+    if (MediaQuery.disableAnimationsOf(context)) {
+      _verticalController.jumpTo(offset);
+      return;
+    }
+    final List<Future<void>> animations = <Future<void>>[];
+    double? primaryTarget;
+    if (_verticalController.hasClients) {
+      final double clamped = offset.clamp(
+        _verticalController.position.minScrollExtent,
+        _verticalController.position.maxScrollExtent,
+      );
+      primaryTarget = clamped;
+      if ((_verticalController.offset - clamped).abs() > 0.5) {
+        animations.add(
+          _verticalController.animateTo(
+            clamped,
+            duration: _filterScrollDuration,
+            curve: _filterScrollCurve,
+          ),
+        );
+      }
+    }
+    if (_fixedVerticalController.hasClients) {
+      final double target = primaryTarget ?? offset;
+      final double clamped = target.clamp(
+        _fixedVerticalController.position.minScrollExtent,
+        _fixedVerticalController.position.maxScrollExtent,
+      );
+      if ((_fixedVerticalController.offset - clamped).abs() > 0.5) {
+        animations.add(
+          _fixedVerticalController.animateTo(
+            clamped,
+            duration: _filterScrollDuration,
+            curve: _filterScrollCurve,
+          ),
+        );
+      }
+    }
+    if (animations.isNotEmpty) {
+      await Future.wait(animations);
+    }
+  }
+
+  void _animateTableToTop() {
+    unawaited(_animateVerticalTo(0));
+  }
+
+  void _animateTableToRowOffset(int visibleRowIndex) {
+    final ({double top, double bottom})? bounds = _rowBoundsForIndex(
+      visibleRowIndex,
+    );
+    if (bounds == null) {
+      return;
+    }
+    unawaited(_animateVerticalTo(bounds.top));
+  }
+
+  void _restoreScrollAfterRowsChange(DataGrid<T> previous) {
+    final Object? focusedRowKey = widget.controller.focusedRowKey;
+    if (focusedRowKey == null) {
+      return;
+    }
+    final int oldIndex = previous.rows.indexWhere(
+      (row) => previous.rowKey(row) == focusedRowKey,
+    );
+    if (oldIndex >= 0 &&
+        oldIndex < widget.rows.length &&
+        widget.rowKey(widget.rows[oldIndex]) == focusedRowKey &&
+        widget.controller.options.sortSpecs.isEmpty) {
+      return;
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) {
+        return;
+      }
+      final int sortedIndex = _sortedRows.indexWhere(
+        (T row) => widget.rowKey(row) == focusedRowKey,
+      );
+      if (sortedIndex == -1) {
+        _animateTableToTop();
+        return;
+      }
+      if (widget.controller.options.paginationMode ==
+          DataGridPaginationMode.local) {
+        final int nextPage =
+            (sortedIndex ~/ widget.controller.options.pageSize) + 1;
+        if (nextPage != widget.controller.options.page) {
+          widget.controller.updateOptions(
+            widget.controller.options.copyWith(page: nextPage),
+          );
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (!mounted) {
+              return;
+            }
+            final int visibleIndex = _findVisibleRowIndexByKey(focusedRowKey);
+            if (visibleIndex == -1) {
+              _animateTableToTop();
+              return;
+            }
+            _animateTableToRowOffset(visibleIndex);
+          });
+          return;
+        }
+      }
+      final int visibleIndex = _findVisibleRowIndexByKey(focusedRowKey);
+      if (visibleIndex == -1) {
+        _animateTableToTop();
+        return;
+      }
+      if (!_isRowFullyVisible(visibleIndex)) {
+        _animateTableToRowOffset(visibleIndex);
+      }
+    });
   }
 
   void _jumpTableToRowOffset(int rowIndex) {
@@ -1608,6 +2014,76 @@ class _DataGridState<T> extends State<DataGrid<T>> {
       return _themeData.hoverRow;
     }
     return base;
+  }
+
+  List<_DataGridGroupSection<T>> _groupSections() {
+    final DataGridGroupConfig<T>? config = widget.groupConfig;
+    if (config == null) {
+      return <_DataGridGroupSection<T>>[];
+    }
+
+    final Map<Object, List<T>> grouped = <Object, List<T>>{};
+    for (final T row in _visibleRows) {
+      final Object groupKey = config.groupKey(row);
+      grouped.putIfAbsent(groupKey, () => <T>[]).add(row);
+    }
+
+    final List<_DataGridGroupSection<T>> sections = grouped.entries.map((
+      MapEntry<Object, List<T>> entry,
+    ) {
+      final String label =
+          config.groupLabel?.call(entry.key, entry.value) ?? '${entry.key}';
+      final bool prevented =
+          config.preventCollapse?.call(entry.key, entry.value) ?? false;
+      final bool initiallyExpanded =
+          config.initiallyExpanded?.call(entry.key, entry.value) ?? true;
+      final bool isExpanded =
+          prevented ||
+          (config.rememberExpandedState
+              ? !_collapsedGroupKeys.contains(entry.key)
+              : initiallyExpanded);
+      return _DataGridGroupSection<T>(
+        key: entry.key,
+        label: label,
+        rows: entry.value,
+        isExpanded: isExpanded,
+        preventCollapse: prevented,
+        sortValue: config.groupSortValue?.call(entry.key, entry.value),
+      );
+    }).toList();
+
+    sections.sort((
+      _DataGridGroupSection<T> left,
+      _DataGridGroupSection<T> right,
+    ) {
+      final Comparable<dynamic>? leftSort = left.sortValue;
+      final Comparable<dynamic>? rightSort = right.sortValue;
+      if (leftSort == null && rightSort == null) {
+        return 0;
+      }
+      if (leftSort == null) {
+        return 1;
+      }
+      if (rightSort == null) {
+        return -1;
+      }
+      return leftSort.compareTo(rightSort);
+    });
+
+    return sections;
+  }
+
+  void _toggleGroup(_DataGridGroupSection<T> section) {
+    if (section.preventCollapse) {
+      return;
+    }
+    setState(() {
+      if (section.isExpanded) {
+        _collapsedGroupKeys.add(section.key);
+      } else {
+        _collapsedGroupKeys.remove(section.key);
+      }
+    });
   }
 
   Widget _buildPinnedSelectionRows() {
@@ -1655,6 +2131,10 @@ class _DataGridState<T> extends State<DataGrid<T>> {
   }
 
   Widget _buildTableRows(List<DataGridColumn<T>> columns) {
+    if (_isGrouped) {
+      return _buildGroupedTableRows(columns);
+    }
+
     return _AnimatedRowsList<T>(
       controller: _verticalController,
       items: _visibleRows,
@@ -1673,6 +2153,10 @@ class _DataGridState<T> extends State<DataGrid<T>> {
         return ValueListenableBuilder<Object?>(
           valueListenable: _hoveredRowKeyNotifier,
           builder: (BuildContext context, Object? hoveredRowKey, _) {
+            final bool isFocusedRow = widget.controller.focusedRowKey == rowKey;
+            final bool isSelectedRow = widget.controller.selectedRowKeys
+                .contains(rowKey);
+            final bool isHoveredRow = hoveredRowKey == rowKey;
             return _TableRowWidget<T>(
               row: row,
               rowKey: rowKey,
@@ -1689,16 +2173,30 @@ class _DataGridState<T> extends State<DataGrid<T>> {
               borderColor: _themeData.border,
               focusedRowKey: widget.controller.focusedRowKey,
               focusedColumnId: widget.controller.focusedColumnId,
+              allowCellBackgroundColor:
+                  !isFocusedRow && !isSelectedRow && !isHoveredRow,
               editingRowKey: _editingRowKey,
               editingColumnId: _editingColumnId,
               editingController: _editingTextController,
               editingFocusNode: _editingFocusNode,
               editingErrorText: _editingErrorText,
               isEditableMode: _isEditableMode,
+              typeToGoHighlightColumnId: _typeToGoHighlightRowKey == rowKey
+                  ? _typeToGoHighlightColumnId
+                  : null,
+              typeToGoHighlightQuery: _typeToGoHighlightRowKey == rowKey
+                  ? _typeToGoHighlightQuery
+                  : '',
+              typeToGoHighlightTick: _typeToGoHighlightRowKey == rowKey
+                  ? _typeToGoHighlightTick
+                  : 0,
               themeData: _themeData,
               onTap: () {
                 widget.onRowTap?.call(row);
               },
+              onDoubleTap: widget.onRowDoubleTap == null
+                  ? null
+                  : () => widget.onRowDoubleTap!(row),
               onCellTap: (int columnIndex) {
                 unawaited(_handleEditableCellActivation(index, columnIndex));
               },
@@ -1800,6 +2298,165 @@ class _DataGridState<T> extends State<DataGrid<T>> {
     );
   }
 
+  Widget _buildGroupedTableRows(List<DataGridColumn<T>> columns) {
+    final List<_DataGridGroupSection<T>> sections = _groupSections();
+    final List<_DataGridGroupedRow<T>> entries = <_DataGridGroupedRow<T>>[];
+    for (final _DataGridGroupSection<T> section in sections) {
+      entries.add(_DataGridGroupedRow<T>.header(section));
+      if (section.isExpanded) {
+        for (final T row in section.rows) {
+          entries.add(_DataGridGroupedRow<T>.row(row));
+        }
+      }
+    }
+
+    return ListView.builder(
+      controller: _verticalController,
+      itemCount: entries.length,
+      itemBuilder: (BuildContext context, int index) {
+        final _DataGridGroupedRow<T> entry = entries[index];
+        final _DataGridGroupSection<T>? section = entry.section;
+        if (section != null) {
+          final Color groupHeaderBackground = Color.alphaBlend(
+            _themeData.accent.withValues(
+              alpha: _themeData.brightness == Brightness.dark ? 0.18 : 0.08,
+            ),
+            _themeData.surface,
+          );
+          final Color groupHeaderBorder = Color.alphaBlend(
+            _themeData.accent.withValues(
+              alpha: _themeData.brightness == Brightness.dark ? 0.34 : 0.22,
+            ),
+            _themeData.border,
+          );
+          return _GroupHeaderRow(
+            badgeRadius: _themeData.badgeRadius,
+            icons: _themeData.icons,
+            label: section.label,
+            rowCount: section.rows.length,
+            isExpanded: section.isExpanded,
+            canCollapse: !section.preventCollapse,
+            height: _defaultRowHeight,
+            width: _tableWidth,
+            backgroundColor: groupHeaderBackground,
+            borderColor: groupHeaderBorder,
+            textColor: _themeData.accent,
+            onToggle: () => _toggleGroup(section),
+          );
+        }
+
+        final T row = entry.row as T;
+        final int visibleRowIndex = _visibleRows.indexWhere(
+          (T candidate) => widget.rowKey(candidate) == widget.rowKey(row),
+        );
+        final int safeVisibleRowIndex = visibleRowIndex == -1
+            ? index
+            : visibleRowIndex;
+        final Object rowKey = widget.rowKey(row);
+        return ValueListenableBuilder<Object?>(
+          valueListenable: _hoveredRowKeyNotifier,
+          builder: (BuildContext context, Object? hoveredRowKey, _) {
+            final bool isFocusedRow = widget.controller.focusedRowKey == rowKey;
+            final bool isSelectedRow = widget.controller.selectedRowKeys
+                .contains(rowKey);
+            final bool isHoveredRow = hoveredRowKey == rowKey;
+            return _TableRowWidget<T>(
+              row: row,
+              rowKey: rowKey,
+              visibleRowIndex: safeVisibleRowIndex,
+              rowHeight:
+                  widget.controller.rowHeights[rowKey] ?? _defaultRowHeight,
+              columns: columns,
+              columnWidths: widget.controller.columnWidths,
+              backgroundColor: _resolveRowColorForHover(
+                safeVisibleRowIndex,
+                row,
+                isHovered: hoveredRowKey == rowKey,
+              ),
+              borderColor: _themeData.border,
+              focusedRowKey: widget.controller.focusedRowKey,
+              focusedColumnId: widget.controller.focusedColumnId,
+              allowCellBackgroundColor:
+                  !isFocusedRow && !isSelectedRow && !isHoveredRow,
+              editingRowKey: _editingRowKey,
+              editingColumnId: _editingColumnId,
+              editingController: _editingTextController,
+              editingFocusNode: _editingFocusNode,
+              editingErrorText: _editingErrorText,
+              isEditableMode: _isEditableMode,
+              typeToGoHighlightColumnId: _typeToGoHighlightRowKey == rowKey
+                  ? _typeToGoHighlightColumnId
+                  : null,
+              typeToGoHighlightQuery: _typeToGoHighlightRowKey == rowKey
+                  ? _typeToGoHighlightQuery
+                  : '',
+              typeToGoHighlightTick: _typeToGoHighlightRowKey == rowKey
+                  ? _typeToGoHighlightTick
+                  : 0,
+              themeData: _themeData,
+              onTap: () {
+                widget.onRowTap?.call(row);
+              },
+              onDoubleTap: widget.onRowDoubleTap == null
+                  ? null
+                  : () => widget.onRowDoubleTap!(row),
+              onCellTap: (int columnIndex) {
+                unawaited(
+                  _handleEditableCellActivation(
+                    safeVisibleRowIndex,
+                    columnIndex,
+                  ),
+                );
+              },
+              onDisplayClearTap: (int columnIndex) {
+                _clearCellAndFocusEditor(safeVisibleRowIndex, columnIndex);
+              },
+              onEditorSubmitted: () async {
+                await _moveEditorFocusVertical(1);
+              },
+              onEditorTapOutside: _handleEditorTapOutside,
+              onEditorClear: () {
+                _editingTextController?.clear();
+                widget.onEditClear?.call();
+              },
+              onEditorKeyEvent: (KeyEvent keyEvent) {
+                if (keyEvent is! KeyDownEvent && keyEvent is! KeyRepeatEvent) {
+                  return KeyEventResult.ignored;
+                }
+                if (keyEvent.logicalKey == LogicalKeyboardKey.escape) {
+                  _cancelEditing();
+                  return KeyEventResult.handled;
+                }
+                if (keyEvent.logicalKey == LogicalKeyboardKey.enter) {
+                  unawaited(_moveEditorFocusVertical(1));
+                  return KeyEventResult.handled;
+                }
+                return KeyEventResult.ignored;
+              },
+              onHoverChanged: (bool hovered) {
+                if (_isScrollActive) {
+                  return;
+                }
+                final Object? nextHoveredRowKey = hovered ? rowKey : null;
+                if (_hoveredRowKeyNotifier.value != nextHoveredRowKey) {
+                  _hoveredRowKeyNotifier.value = nextHoveredRowKey;
+                }
+              },
+              onResizeColumn: (DataGridColumn<T> column, double delta) {
+                widget.controller.resizeColumn(
+                  column.id,
+                  delta,
+                  column.minWidth,
+                  column.maxWidth,
+                );
+              },
+            );
+          },
+        );
+      },
+    );
+  }
+
   void _handlePointerSignal(PointerSignalEvent event) {
     if (event is! PointerScrollEvent) {
       return;
@@ -1865,6 +2522,9 @@ class _DataGridState<T> extends State<DataGrid<T>> {
     if (_visibleRows.isEmpty) {
       return KeyEventResult.ignored;
     }
+    if (_handleTypeToGo(event)) {
+      return KeyEventResult.handled;
+    }
     switch (event.logicalKey) {
       case LogicalKeyboardKey.arrowLeft:
         _moveFocusByColumnDelta(-1);
@@ -1913,7 +2573,21 @@ class _DataGridState<T> extends State<DataGrid<T>> {
     }
   }
 
+  String? get _settingsHeader {
+    final id = widget.settingsHeaderColumnId;
+    if (widget.showFooter || id == null) return null;
+    for (final column in _orderedVisibleColumns) {
+      if (column.id == id &&
+          (widget.controller.columnWidths[id] ?? column.width) >= 135 &&
+          column.headerBuilder == null) {
+        return id;
+      }
+    }
+    return null;
+  }
+
   Future<void> _openColumnSettings() async {
+    final labels = widget.settingsLabels;
     final List<DataGridColumn<T>> columns = widget.columns;
     final DataGridThemeData themeData = _themeData;
     final ScrollController settingsScrollController = ScrollController();
@@ -1953,7 +2627,7 @@ class _DataGridState<T> extends State<DataGrid<T>> {
                   decoration: BoxDecoration(
                     color: panelColor,
                     borderRadius: BorderRadius.circular(
-                      themeData.surfaceRadius + 6,
+                      themeData.surfaceRadius + 4,
                     ),
                     border: Border.all(color: panelBorder),
                     boxShadow: <BoxShadow>[
@@ -1981,7 +2655,7 @@ class _DataGridState<T> extends State<DataGrid<T>> {
                                 crossAxisAlignment: CrossAxisAlignment.start,
                                 children: <Widget>[
                                   Text(
-                                    'Column settings',
+                                    labels?.title ?? 'Column settings',
                                     style: Theme.of(context)
                                         .textTheme
                                         .headlineSmall
@@ -1992,7 +2666,11 @@ class _DataGridState<T> extends State<DataGrid<T>> {
                                   ),
                                   const SizedBox(height: 8),
                                   Text(
-                                    '$visibleCount of ${ordered.length} columns visible. Drag rows to shape the table layout.',
+                                    labels?.visibleCount(
+                                          visibleCount,
+                                          ordered.length,
+                                        ) ??
+                                        '$visibleCount of ${ordered.length} columns visible. Drag rows to shape the table layout.',
                                     style: Theme.of(context)
                                         .textTheme
                                         .bodyMedium
@@ -2007,7 +2685,9 @@ class _DataGridState<T> extends State<DataGrid<T>> {
                             const SizedBox(width: 12),
                             IconButton(
                               onPressed: () => Navigator.of(context).pop(),
-                              tooltip: 'Close',
+                              tooltip: MaterialLocalizations.of(
+                                context,
+                              ).closeButtonTooltip,
                               style: IconButton.styleFrom(
                                 backgroundColor: themeData.surfaceMuted,
                                 foregroundColor: themeData.footerText,
@@ -2017,7 +2697,7 @@ class _DataGridState<T> extends State<DataGrid<T>> {
                                   ),
                                 ),
                               ),
-                              icon: const Icon(Icons.close_rounded),
+                              icon: Icon(themeData.icons.close),
                             ),
                           ],
                         ),
@@ -2029,7 +2709,9 @@ class _DataGridState<T> extends State<DataGrid<T>> {
                           ),
                           decoration: BoxDecoration(
                             color: themeData.surfaceMuted,
-                            borderRadius: BorderRadius.circular(16),
+                            borderRadius: BorderRadius.circular(
+                              themeData.pagerButtonRadius,
+                            ),
                             border: Border.all(
                               color: themeData.border.withValues(alpha: 0.5),
                             ),
@@ -2037,14 +2719,15 @@ class _DataGridState<T> extends State<DataGrid<T>> {
                           child: Row(
                             children: <Widget>[
                               Icon(
-                                Icons.view_column_rounded,
+                                themeData.icons.columns,
                                 size: 18,
                                 color: themeData.accent,
                               ),
                               const SizedBox(width: 10),
                               Expanded(
                                 child: Text(
-                                  'Visible columns stay in the table. Hidden ones can be brought back anytime.',
+                                  labels?.hint ??
+                                      'Visible columns stay in the table. Hidden ones can be brought back anytime.',
                                   style: Theme.of(context).textTheme.bodySmall
                                       ?.copyWith(
                                         color: themeData.footerText,
@@ -2064,13 +2747,17 @@ class _DataGridState<T> extends State<DataGrid<T>> {
                                     ? 0.38
                                     : 0.72,
                               ),
-                              borderRadius: BorderRadius.circular(22),
+                              borderRadius: BorderRadius.circular(
+                                themeData.pagerButtonRadius,
+                              ),
                               border: Border.all(
                                 color: themeData.border.withValues(alpha: 0.55),
                               ),
                             ),
                             child: ClipRRect(
-                              borderRadius: BorderRadius.circular(22),
+                              borderRadius: BorderRadius.circular(
+                                themeData.pagerButtonRadius,
+                              ),
                               child: Scrollbar(
                                 controller: settingsScrollController,
                                 thumbVisibility: true,
@@ -2113,7 +2800,8 @@ class _DataGridState<T> extends State<DataGrid<T>> {
                                                       decoration: BoxDecoration(
                                                         borderRadius:
                                                             BorderRadius.circular(
-                                                              20,
+                                                              themeData
+                                                                  .pagerButtonRadius,
                                                             ),
                                                         boxShadow: <BoxShadow>[
                                                           BoxShadow(
@@ -2137,55 +2825,62 @@ class _DataGridState<T> extends State<DataGrid<T>> {
                                                 },
                                           );
                                         },
-                                    itemBuilder: (BuildContext context, int index) {
-                                      final DataGridColumn<T> column = columns
-                                          .firstWhere(
-                                            (DataGridColumn<T> item) =>
-                                                item.id == ordered[index],
-                                          );
-                                      final bool isVisible =
-                                          !hidden.contains(column.id) ||
-                                          !column.hideable;
-                                      return Padding(
-                                        key: ValueKey<String>(column.id),
-                                        padding: EdgeInsets.only(
-                                          bottom: index == ordered.length - 1
-                                              ? 0
-                                              : 12,
-                                        ),
-                                        child: _ColumnSettingsRow(
-                                          label: column.label,
-                                          isVisible: isVisible,
-                                          hideable: column.hideable,
-                                          reorderable: column.reorderable,
-                                          themeData: themeData,
-                                          onChanged: column.hideable
-                                              ? (bool value) {
-                                                  setState(() {
-                                                    if (value) {
-                                                      hidden.remove(column.id);
-                                                    } else {
-                                                      hidden.add(column.id);
+                                    itemBuilder:
+                                        (BuildContext context, int index) {
+                                          final DataGridColumn<T> column =
+                                              columns.firstWhere(
+                                                (DataGridColumn<T> item) =>
+                                                    item.id == ordered[index],
+                                              );
+                                          final bool isVisible =
+                                              !hidden.contains(column.id) ||
+                                              !column.hideable;
+                                          return Padding(
+                                            key: ValueKey<String>(column.id),
+                                            padding: EdgeInsets.only(
+                                              bottom:
+                                                  index == ordered.length - 1
+                                                  ? 0
+                                                  : 12,
+                                            ),
+                                            child: _ColumnSettingsRow(
+                                              requiredLabel:
+                                                  labels?.requiredColumn ??
+                                                  'Required',
+                                              label: column.label,
+                                              isVisible: isVisible,
+                                              hideable: column.hideable,
+                                              reorderable: column.reorderable,
+                                              themeData: themeData,
+                                              onChanged: column.hideable
+                                                  ? (bool value) {
+                                                      setState(() {
+                                                        if (value) {
+                                                          hidden.remove(
+                                                            column.id,
+                                                          );
+                                                        } else {
+                                                          hidden.add(column.id);
+                                                        }
+                                                      });
                                                     }
-                                                  });
-                                                }
-                                              : null,
-                                          dragHandle: column.reorderable
-                                              ? ReorderableDragStartListener(
-                                                  index: index,
-                                                  child: Icon(
-                                                    Icons
-                                                        .drag_indicator_rounded,
-                                                    color: themeData.footerText,
-                                                  ),
-                                                )
-                                              : Icon(
-                                                  Icons.lock_outline_rounded,
-                                                  color: themeData.muted,
-                                                ),
-                                        ),
-                                      );
-                                    },
+                                                  : null,
+                                              dragHandle: column.reorderable
+                                                  ? ReorderableDragStartListener(
+                                                      index: index,
+                                                      child: Icon(
+                                                        themeData.icons.drag,
+                                                        color: themeData
+                                                            .footerText,
+                                                      ),
+                                                    )
+                                                  : Icon(
+                                                      themeData.icons.locked,
+                                                      color: themeData.muted,
+                                                    ),
+                                            ),
+                                          );
+                                        },
                                     onReorder: (int oldIndex, int newIndex) {
                                       setState(() {
                                         if (newIndex > oldIndex) {
@@ -2217,7 +2912,7 @@ class _DataGridState<T> extends State<DataGrid<T>> {
                                   fontWeight: FontWeight.w700,
                                 ),
                               ),
-                              child: const Text('Reset'),
+                              child: Text(labels?.reset ?? 'Reset'),
                             ),
                             const Spacer(),
                             OutlinedButton(
@@ -2230,10 +2925,16 @@ class _DataGridState<T> extends State<DataGrid<T>> {
                                   vertical: 16,
                                 ),
                                 shape: RoundedRectangleBorder(
-                                  borderRadius: BorderRadius.circular(16),
+                                  borderRadius: BorderRadius.circular(
+                                    themeData.pagerButtonRadius,
+                                  ),
                                 ),
                               ),
-                              child: const Text('Cancel'),
+                              child: Text(
+                                MaterialLocalizations.of(
+                                  context,
+                                ).cancelButtonLabel,
+                              ),
                             ),
                             const SizedBox(width: 12),
                             FilledButton(
@@ -2244,20 +2945,24 @@ class _DataGridState<T> extends State<DataGrid<T>> {
                                   ]),
                               style: FilledButton.styleFrom(
                                 backgroundColor: themeData.accent,
-                                foregroundColor:
-                                    themeData.filledControlForeground,
+                                foregroundColor: _filledButtonForeground(
+                                  context,
+                                  themeData,
+                                ),
                                 padding: const EdgeInsets.symmetric(
                                   horizontal: 24,
                                   vertical: 16,
                                 ),
                                 shape: RoundedRectangleBorder(
-                                  borderRadius: BorderRadius.circular(18),
+                                  borderRadius: BorderRadius.circular(
+                                    themeData.pagerButtonRadius,
+                                  ),
                                 ),
                                 textStyle: const TextStyle(
                                   fontWeight: FontWeight.w700,
                                 ),
                               ),
-                              child: const Text('Apply'),
+                              child: Text(labels?.apply ?? 'Apply'),
                             ),
                           ],
                         ),
@@ -2273,7 +2978,7 @@ class _DataGridState<T> extends State<DataGrid<T>> {
     );
     settingsScrollController.dispose();
 
-    if (result == null || result.isEmpty) {
+    if (!mounted || result == null || result.isEmpty) {
       return;
     }
     final String hiddenMarker = result.firstWhere(
@@ -2290,6 +2995,69 @@ class _DataGridState<T> extends State<DataGrid<T>> {
       hiddenColumnIds: hidden,
       orderedColumnIds: ordered,
     );
+  }
+
+  Widget _buildHeaderAndExtraTopRows(List<DataGridColumn<T>> columns) {
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: <Widget>[
+        _TableHeader<T>(
+          settingsHeader: _settingsHeader,
+          settingsButton: IconButton(
+            key: const Key('table-column-settings'),
+            tooltip: widget.settingsLabels?.title ?? 'Column settings',
+            onPressed: _openColumnSettings,
+            style: IconButton.styleFrom(
+              backgroundColor: Colors.transparent,
+              padding: EdgeInsets.zero,
+              minimumSize: Size.square(_headerHeight),
+            ),
+            icon: Icon(_themeData.icons.settings, size: 17),
+          ),
+          columns: columns,
+          themeData: _themeData,
+          height: _headerHeight,
+          columnWidths: widget.controller.columnWidths,
+          sortSpecs: widget.controller.options.sortSpecs,
+          onResizeColumn: (DataGridColumn<T> column, double delta) {
+            widget.controller.resizeColumn(
+              column.id,
+              delta,
+              column.minWidth,
+              column.maxWidth,
+            );
+          },
+          onSortColumn: (DataGridColumn<T> column) {
+            _ensureTableAnchorFocus(preferredColumnId: column.id);
+            widget.controller.toggleSort(
+              column.id,
+              multiSort: widget.multiSort,
+            );
+          },
+        ),
+        if (widget.extraTopValues != null)
+          _SupplementaryRow<T>(
+            values: widget.extraTopValues!,
+            columns: columns,
+            themeData: _themeData,
+            columnWidths: widget.controller.columnWidths,
+            height: _supplementaryRowHeight,
+          ),
+      ],
+    );
+  }
+
+  Widget _buildEmptyTableBody() {
+    return _DataGridEmptyState(
+      message: widget.emptyMessage,
+      retryLabel: widget.retryLabel,
+      onRetry: widget.onRetry,
+      themeData: _themeData,
+    );
+  }
+
+  Widget _buildBlankTableBody() {
+    return ColoredBox(color: _themeData.row);
   }
 
   @override
@@ -2315,6 +3083,7 @@ class _DataGridState<T> extends State<DataGrid<T>> {
             child: Stack(
               children: <Widget>[
                 Container(
+                  clipBehavior: Clip.antiAlias,
                   decoration: BoxDecoration(
                     color: _themeData.surface,
                     borderRadius: BorderRadius.circular(
@@ -2334,6 +3103,9 @@ class _DataGridState<T> extends State<DataGrid<T>> {
                                 _tableWidth,
                                 constraints.maxWidth - 4,
                               );
+                              final bool hasNoRows = _visibleRows.isEmpty;
+                              final bool showEmptyBody =
+                                  hasNoRows && !widget.loading;
                               return Row(
                                 children: <Widget>[
                                   if (_selectionConfig.enableCheckboxSelection)
@@ -2376,8 +3148,7 @@ class _DataGridState<T> extends State<DataGrid<T>> {
                                           ),
                                           if (widget.extraTopValues != null)
                                             _PinnedCheckboxSpacerRow(
-                                              height: _themeData
-                                                  .supplementaryRowHeight,
+                                              height: _supplementaryRowHeight,
                                               color: _themeData.surfaceMuted,
                                               borderColor: _themeData.border,
                                             ),
@@ -2386,17 +3157,23 @@ class _DataGridState<T> extends State<DataGrid<T>> {
                                           ),
                                           if (widget.extraBottomValues != null)
                                             _PinnedCheckboxSpacerRow(
-                                              height: _themeData
-                                                  .supplementaryRowHeight,
+                                              height: _supplementaryRowHeight,
                                               color: _themeData.surfaceMuted,
                                               borderColor: _themeData.border,
                                             ),
                                           if (widget.summaryValues != null &&
                                               widget.summaryValues!.isNotEmpty)
                                             _PinnedCheckboxSpacerRow(
-                                              height:
-                                                  _themeData.summaryRowHeight,
+                                              height: _summaryRowHeight,
                                               color: _themeData.summaryRow,
+                                              borderColor: _themeData.border,
+                                              topBorder: true,
+                                            ),
+                                          if (!hasNoRows)
+                                            _PinnedCheckboxSpacerRow(
+                                              height:
+                                                  _horizontalScrollbarReserveExtent,
+                                              color: _themeData.surface,
                                               borderColor: _themeData.border,
                                               topBorder: true,
                                             ),
@@ -2404,124 +3181,110 @@ class _DataGridState<T> extends State<DataGrid<T>> {
                                       ),
                                     ),
                                   Expanded(
-                                    child: Scrollbar(
-                                      controller: _verticalController,
-                                      thumbVisibility: true,
-                                      trackVisibility: true,
-                                      notificationPredicate:
-                                          (ScrollNotification notification) =>
-                                              notification.metrics.axis ==
-                                              Axis.vertical,
-                                      child: Scrollbar(
-                                        controller: _horizontalController,
-                                        thumbVisibility: true,
-                                        trackVisibility: true,
-                                        notificationPredicate:
-                                            (ScrollNotification notification) =>
-                                                notification.metrics.axis ==
-                                                Axis.horizontal,
-                                        child: SingleChildScrollView(
-                                          controller: _horizontalController,
-                                          scrollDirection: Axis.horizontal,
-                                          child: SizedBox(
-                                            width: tableWidth,
-                                            child: Column(
-                                              children: <Widget>[
-                                                _TableHeader<T>(
-                                                  columns: columns,
-                                                  themeData: _themeData,
-                                                  height: _headerHeight,
-                                                  columnWidths: widget
-                                                      .controller
-                                                      .columnWidths,
-                                                  sortSpecs: widget
-                                                      .controller
-                                                      .options
-                                                      .sortSpecs,
-                                                  onResizeColumn:
-                                                      (
-                                                        DataGridColumn<T>
-                                                        column,
-                                                        double delta,
-                                                      ) {
-                                                        widget.controller
-                                                            .resizeColumn(
-                                                              column.id,
-                                                              delta,
-                                                              column.minWidth,
-                                                              column.maxWidth,
-                                                            );
-                                                      },
-                                                  onSortColumn:
-                                                      (
-                                                        DataGridColumn<T>
-                                                        column,
-                                                      ) {
-                                                        _ensureTableAnchorFocus(
-                                                          preferredColumnId:
-                                                              column.id,
-                                                        );
-                                                        widget.controller
-                                                            .toggleSort(
-                                                              column.id,
-                                                              multiSort: widget
-                                                                  .multiSort,
-                                                            );
-                                                      },
+                                    child: hasNoRows
+                                        ? Column(
+                                            children: <Widget>[
+                                              SingleChildScrollView(
+                                                controller:
+                                                    _horizontalController,
+                                                scrollDirection:
+                                                    Axis.horizontal,
+                                                child: SizedBox(
+                                                  width: tableWidth,
+                                                  child:
+                                                      _buildHeaderAndExtraTopRows(
+                                                        columns,
+                                                      ),
                                                 ),
-                                                if (widget.extraTopValues !=
-                                                    null)
-                                                  _SupplementaryRow<T>(
-                                                    values:
-                                                        widget.extraTopValues!,
-                                                    columns: columns,
-                                                    themeData: _themeData,
-                                                    columnWidths: widget
-                                                        .controller
-                                                        .columnWidths,
-                                                    height: _themeData
-                                                        .supplementaryRowHeight,
-                                                  ),
-                                                Expanded(
-                                                  child: _buildTableRows(
-                                                    columns,
+                                              ),
+                                              Expanded(
+                                                child: showEmptyBody
+                                                    ? _buildEmptyTableBody()
+                                                    : _buildBlankTableBody(),
+                                              ),
+                                            ],
+                                          )
+                                        : Scrollbar(
+                                            controller: _verticalController,
+                                            thumbVisibility: true,
+                                            trackVisibility: true,
+                                            notificationPredicate:
+                                                (
+                                                  ScrollNotification
+                                                  notification,
+                                                ) =>
+                                                    notification.metrics.axis ==
+                                                    Axis.vertical,
+                                            child: Scrollbar(
+                                              controller: _horizontalController,
+                                              thumbVisibility: true,
+                                              trackVisibility: true,
+                                              notificationPredicate:
+                                                  (
+                                                    ScrollNotification
+                                                    notification,
+                                                  ) =>
+                                                      notification
+                                                          .metrics
+                                                          .axis ==
+                                                      Axis.horizontal,
+                                              child: SingleChildScrollView(
+                                                controller:
+                                                    _horizontalController,
+                                                scrollDirection:
+                                                    Axis.horizontal,
+                                                child: SizedBox(
+                                                  width: tableWidth,
+                                                  child: Column(
+                                                    children: <Widget>[
+                                                      _buildHeaderAndExtraTopRows(
+                                                        columns,
+                                                      ),
+                                                      Expanded(
+                                                        child: _buildTableRows(
+                                                          columns,
+                                                        ),
+                                                      ),
+                                                      if (widget
+                                                              .extraBottomValues !=
+                                                          null)
+                                                        _SupplementaryRow<T>(
+                                                          values: widget
+                                                              .extraBottomValues!,
+                                                          columns: columns,
+                                                          themeData: _themeData,
+                                                          columnWidths: widget
+                                                              .controller
+                                                              .columnWidths,
+                                                          height:
+                                                              _supplementaryRowHeight,
+                                                        ),
+                                                      if (widget.summaryValues !=
+                                                              null &&
+                                                          widget
+                                                              .summaryValues!
+                                                              .isNotEmpty)
+                                                        _SummaryRow<T>(
+                                                          values: widget
+                                                              .summaryValues!,
+                                                          columns: columns,
+                                                          themeData: _themeData,
+                                                          columnWidths: widget
+                                                              .controller
+                                                              .columnWidths,
+                                                          height:
+                                                              _summaryRowHeight,
+                                                        ),
+                                                      const SizedBox(
+                                                        height:
+                                                            _horizontalScrollbarReserveExtent,
+                                                      ),
+                                                    ],
                                                   ),
                                                 ),
-                                                if (widget.extraBottomValues !=
-                                                    null)
-                                                  _SupplementaryRow<T>(
-                                                    values: widget
-                                                        .extraBottomValues!,
-                                                    columns: columns,
-                                                    themeData: _themeData,
-                                                    columnWidths: widget
-                                                        .controller
-                                                        .columnWidths,
-                                                    height: _themeData
-                                                        .supplementaryRowHeight,
-                                                  ),
-                                                if (widget.summaryValues !=
-                                                        null &&
-                                                    widget
-                                                        .summaryValues!
-                                                        .isNotEmpty)
-                                                  _SummaryRow<T>(
-                                                    values:
-                                                        widget.summaryValues!,
-                                                    columns: columns,
-                                                    themeData: _themeData,
-                                                    columnWidths: widget
-                                                        .controller
-                                                        .columnWidths,
-                                                    height: _themeData
-                                                        .summaryRowHeight,
-                                                  ),
-                                              ],
+                                              ),
                                             ),
                                           ),
-                                        ),
-                                      ),
-                                    ),
                                   ),
                                 ],
                               );
@@ -2580,7 +3343,9 @@ class _DataGridState<T> extends State<DataGrid<T>> {
                   right: _themeData.loadingBarInset,
                   child: IgnorePointer(
                     child: AnimatedOpacity(
-                      duration: const Duration(milliseconds: 180),
+                      duration: MediaQuery.disableAnimationsOf(context)
+                          ? Duration.zero
+                          : const Duration(milliseconds: 180),
                       curve: Curves.easeOut,
                       opacity: widget.loading ? 1 : 0,
                       child: TickerMode(
@@ -2599,10 +3364,18 @@ class _DataGridState<T> extends State<DataGrid<T>> {
                     ),
                   ),
                 ),
-                if (!widget.showFooter)
+                if (!widget.showFooter && _settingsHeader == null)
                   Positioned(
                     left: _themeData.loadingBarInset,
-                    bottom: _themeData.loadingBarInset,
+                    bottom:
+                        _themeData.loadingBarInset +
+                        (widget.extraBottomValues != null
+                            ? _supplementaryRowHeight
+                            : 0) +
+                        (widget.summaryValues != null &&
+                                widget.summaryValues!.isNotEmpty
+                            ? _summaryRowHeight
+                            : 0),
                     child: _ColumnSettingsFloatingButton(
                       themeData: _themeData,
                       onPressed: _openColumnSettings,
@@ -2646,7 +3419,7 @@ class _AnimatedRowsList<T> extends StatelessWidget {
       addAutomaticKeepAlives: false,
       addRepaintBoundaries: true,
       addSemanticIndexes: false,
-      cacheExtent: 720,
+      cacheExtent: itemExtent == null ? null : itemExtent! * 4,
       itemCount: items.length,
       itemBuilder: (BuildContext context, int index) {
         final T item = items[index];
@@ -2656,8 +3429,76 @@ class _AnimatedRowsList<T> extends StatelessWidget {
   }
 }
 
+class _DataGridEmptyState extends StatelessWidget {
+  const _DataGridEmptyState({
+    required this.message,
+    required this.retryLabel,
+    required this.themeData,
+    this.onRetry,
+  });
+
+  final String message;
+  final String retryLabel;
+  final DataGridThemeData themeData;
+  final FutureOr<void> Function()? onRetry;
+
+  @override
+  Widget build(BuildContext context) {
+    return ColoredBox(
+      key: const Key('table-empty-state'),
+      color: themeData.row,
+      child: Center(
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              Text(
+                message,
+                textAlign: TextAlign.center,
+                style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                  color: themeData.footerText,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              if (onRetry != null) ...<Widget>[
+                const SizedBox(height: 12),
+                FilledButton(
+                  key: const Key('table-empty-retry'),
+                  onPressed: () {
+                    final FutureOr<void>? result = onRetry?.call();
+                    if (result is Future<void>) {
+                      unawaited(result);
+                    }
+                  },
+                  style: FilledButton.styleFrom(
+                    backgroundColor: themeData.accent,
+                    foregroundColor: _filledButtonForeground(
+                      context,
+                      themeData,
+                    ),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 18,
+                      vertical: 12,
+                    ),
+                  ),
+                  child: Text(retryLabel),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class _TableHeader<T> extends StatelessWidget {
+  final String? settingsHeader;
+  final Widget settingsButton;
   const _TableHeader({
+    required this.settingsHeader,
+    required this.settingsButton,
     required this.columns,
     required this.themeData,
     required this.height,
@@ -2693,6 +3534,7 @@ class _TableHeader<T> extends StatelessWidget {
               : sortSpecs[sortIndex].direction;
           final double width = columnWidths[column.id] ?? column.width;
           return _HeaderCell<T>(
+            settingsButton: column.id == settingsHeader ? settingsButton : null,
             key: Key('table-header-${column.id}'),
             column: column,
             themeData: themeData,
@@ -2710,7 +3552,9 @@ class _TableHeader<T> extends StatelessWidget {
 }
 
 class _HeaderCell<T> extends StatelessWidget {
+  final Widget? settingsButton;
   const _HeaderCell({
+    this.settingsButton,
     super.key,
     required this.column,
     required this.themeData,
@@ -2764,6 +3608,7 @@ class _HeaderCell<T> extends StatelessWidget {
                           ? MainAxisAlignment.end
                           : MainAxisAlignment.start,
                       children: <Widget>[
+                        ?settingsButton,
                         Flexible(
                           child: Text(
                             column.label,
@@ -2806,10 +3651,10 @@ class _HeaderCell<T> extends StatelessWidget {
                           Icon(
                             switch (sortDirection) {
                               DataGridSortDirection.asc =>
-                                Icons.arrow_upward_rounded,
+                                themeData.icons.ascending,
                               DataGridSortDirection.desc =>
-                                Icons.arrow_downward_rounded,
-                              null => Icons.unfold_more_rounded,
+                                themeData.icons.descending,
+                              null => themeData.icons.unsorted,
                             },
                             size: 14,
                             color: sortDirection == null
@@ -2855,14 +3700,19 @@ class _TableRowWidget<T> extends StatelessWidget {
     required this.borderColor,
     required this.focusedRowKey,
     required this.focusedColumnId,
+    required this.allowCellBackgroundColor,
     required this.editingRowKey,
     required this.editingColumnId,
     required this.editingController,
     required this.editingFocusNode,
     required this.editingErrorText,
     required this.isEditableMode,
+    required this.typeToGoHighlightColumnId,
+    required this.typeToGoHighlightQuery,
+    required this.typeToGoHighlightTick,
     required this.themeData,
     required this.onTap,
+    required this.onDoubleTap,
     required this.onCellTap,
     required this.onDisplayClearTap,
     required this.onEditorSubmitted,
@@ -2883,14 +3733,19 @@ class _TableRowWidget<T> extends StatelessWidget {
   final Color borderColor;
   final Object? focusedRowKey;
   final String? focusedColumnId;
+  final bool allowCellBackgroundColor;
   final Object? editingRowKey;
   final String? editingColumnId;
   final TextEditingController? editingController;
   final FocusNode? editingFocusNode;
   final String? editingErrorText;
   final bool isEditableMode;
+  final String? typeToGoHighlightColumnId;
+  final String typeToGoHighlightQuery;
+  final int typeToGoHighlightTick;
   final DataGridThemeData themeData;
   final VoidCallback onTap;
+  final VoidCallback? onDoubleTap;
   final ValueChanged<int> onCellTap;
   final ValueChanged<int> onDisplayClearTap;
   final Future<void> Function() onEditorSubmitted;
@@ -2902,7 +3757,7 @@ class _TableRowWidget<T> extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return MouseRegion(
+    final cells = MouseRegion(
       onEnter: (_) => onHoverChanged(true),
       onExit: (_) => onHoverChanged(false),
       child: Stack(
@@ -2927,8 +3782,22 @@ class _TableRowWidget<T> extends StatelessWidget {
                     Theme.of(context).textTheme.bodyMedium?.copyWith(
                       color: themeData.editorText,
                     );
+                final String typeToGoText =
+                    column.editorText?.call(row) ??
+                    column.sortValue?.call(row)?.toString() ??
+                    '';
+                final bool showTypeToGoHighlight =
+                    !isEditing &&
+                    typeToGoHighlightTick > 0 &&
+                    typeToGoHighlightColumnId == column.id &&
+                    typeToGoText.toLowerCase().startsWith(
+                      typeToGoHighlightQuery.toLowerCase(),
+                    );
                 final Color cellFill = isEditing || isFocused
                     ? themeData.sortHighlight
+                    : allowCellBackgroundColor
+                    ? column.cellBackgroundColor?.call(context, row) ??
+                          backgroundColor
                     : backgroundColor;
                 return Stack(
                   children: <Widget>[
@@ -3065,9 +3934,8 @@ class _TableRowWidget<T> extends StatelessWidget {
                                             child: Center(
                                               child: Icon(
                                                 editingErrorText != null
-                                                    ? Icons
-                                                          .error_outline_rounded
-                                                    : Icons.close_rounded,
+                                                    ? themeData.icons.error
+                                                    : themeData.icons.close,
                                                 size: themeData
                                                     .clearButtonIconSize,
                                                 color: editingErrorText != null
@@ -3093,7 +3961,26 @@ class _TableRowWidget<T> extends StatelessWidget {
                                       ),
                                       child: Align(
                                         alignment: column.alignment,
-                                        child: column.cellBuilder(context, row),
+                                        child: showTypeToGoHighlight
+                                            ? _TypeToGoHighlightedCellText(
+                                                key: ValueKey<String>(
+                                                  '$rowKey-${column.id}-$typeToGoHighlightTick',
+                                                ),
+                                                text: typeToGoText,
+                                                query: typeToGoHighlightQuery,
+                                                style:
+                                                    column.typeToGoTextStyle
+                                                        ?.call(context, row) ??
+                                                    column.editorTextStyle
+                                                        ?.call(context, row) ??
+                                                    Theme.of(
+                                                      context,
+                                                    ).textTheme.bodyMedium,
+                                                alignment: column.alignment,
+                                                highlightColor: themeData.accent
+                                                    .withValues(alpha: 0.52),
+                                              )
+                                            : column.cellBuilder(context, row),
                                       ),
                                     ),
                                   ),
@@ -3118,7 +4005,7 @@ class _TableRowWidget<T> extends StatelessWidget {
                                               width: themeData.clearButtonSize,
                                               height: themeData.clearButtonSize,
                                               child: Icon(
-                                                Icons.close_rounded,
+                                                themeData.icons.close,
                                                 size: themeData
                                                     .clearButtonIconSize,
                                                 color: themeData.muted,
@@ -3140,7 +4027,84 @@ class _TableRowWidget<T> extends StatelessWidget {
         ],
       ),
     );
+    return onDoubleTap == null
+        ? cells
+        : GestureDetector(onDoubleTap: onDoubleTap, child: cells);
   }
+}
+
+class _TypeToGoHighlightedCellText extends StatelessWidget {
+  const _TypeToGoHighlightedCellText({
+    super.key,
+    required this.text,
+    required this.query,
+    required this.style,
+    required this.alignment,
+    required this.highlightColor,
+  });
+
+  final String text;
+  final String query;
+  final TextStyle? style;
+  final Alignment alignment;
+  final Color highlightColor;
+
+  @override
+  Widget build(BuildContext context) {
+    final TextStyle baseStyle = style ?? DefaultTextStyle.of(context).style;
+    final TextStyle highlightStyle = baseStyle.copyWith(
+      backgroundColor: highlightColor,
+    );
+    return Text.rich(
+      TextSpan(
+        children: _buildTypeToGoHighlightedTextSpans(
+          text: text,
+          baseStyle: baseStyle,
+          query: query,
+          highlightStyle: highlightStyle,
+        ),
+      ),
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+      textAlign: _textAlignForAlignment(alignment),
+      style: baseStyle,
+    );
+  }
+}
+
+TextAlign _textAlignForAlignment(Alignment alignment) {
+  if (alignment.x > 0.33) {
+    return TextAlign.right;
+  }
+  if (alignment.x < -0.33) {
+    return TextAlign.left;
+  }
+  return TextAlign.center;
+}
+
+List<InlineSpan> _buildTypeToGoHighlightedTextSpans({
+  required String text,
+  required TextStyle baseStyle,
+  required String query,
+  required TextStyle highlightStyle,
+}) {
+  if (text.isEmpty || query.isEmpty) {
+    return <InlineSpan>[TextSpan(text: text, style: baseStyle)];
+  }
+  final int highlightEnd = math.min(
+    query.characters.length,
+    text.characters.length,
+  );
+  return <InlineSpan>[
+    TextSpan(
+      text: text.characters.take(highlightEnd).toString(),
+      style: highlightStyle,
+    ),
+    TextSpan(
+      text: text.characters.skip(highlightEnd).toString(),
+      style: baseStyle,
+    ),
+  ];
 }
 
 class _PinnedCheckboxHeader extends StatelessWidget {
@@ -3447,11 +4411,22 @@ class _DataGridFooter extends StatelessWidget {
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: <Widget>[
-          IconButton(
-            onPressed: onOpenSettings,
+          SizedBox(
             key: const Key('table-column-settings'),
-            icon: const Icon(Icons.tune_rounded),
-            tooltip: 'Column settings',
+            width: themeData.pagerButtonSize,
+            height: themeData.pagerButtonSize,
+            child: IconButton(
+              onPressed: onOpenSettings,
+              padding: EdgeInsets.zero,
+              icon: Icon(
+                themeData.icons.settings,
+                size: themeData.pagerIconSize,
+              ),
+              tooltip: 'Column settings',
+              style: IconButton.styleFrom(
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              ),
+            ),
           ),
           Text(
             'Rows',
@@ -3518,14 +4493,14 @@ class _DataGridFooter extends StatelessWidget {
           _PagerButton(
             buttonKey: const Key('table-page-previous'),
             onPressed: loading ? null : onPrevious,
-            icon: Icons.chevron_left,
+            icon: themeData.icons.previous,
             themeData: themeData,
           ),
           const SizedBox(width: 4),
           _PagerButton(
             buttonKey: const Key('table-page-next'),
             onPressed: loading ? null : onNext,
-            icon: Icons.chevron_right,
+            icon: themeData.icons.next,
             filled: true,
             themeData: themeData,
           ),
@@ -3600,27 +4575,179 @@ class _ColumnSettingsFloatingButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final double buttonSize = math.max(24, themeData.pagerButtonSize - 2);
+    final double iconSize = math.max(14, themeData.pagerIconSize - 2);
     return Material(
       color: themeData.surface.withValues(alpha: 0.96),
       elevation: 3,
       shadowColor: Colors.black.withValues(alpha: 0.10),
-      borderRadius: BorderRadius.circular(themeData.pagerButtonRadius + 4),
-      child: IconButton(
+      borderRadius: BorderRadius.circular(themeData.pagerButtonRadius),
+      child: SizedBox(
         key: const Key('table-column-settings'),
-        onPressed: onPressed,
-        icon: const Icon(Icons.tune_rounded),
-        tooltip: 'Column settings',
-        style: IconButton.styleFrom(
-          minimumSize: Size(
-            themeData.pagerButtonSize + 6,
-            themeData.pagerButtonSize + 6,
+        width: buttonSize,
+        height: buttonSize,
+        child: IconButton(
+          onPressed: onPressed,
+          padding: EdgeInsets.zero,
+          icon: Icon(themeData.icons.settings, size: iconSize),
+          tooltip: 'Column settings',
+          style: IconButton.styleFrom(
+            minimumSize: Size(buttonSize, buttonSize),
+            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+            backgroundColor: themeData.surface.withValues(alpha: 0.92),
+            foregroundColor: themeData.footerText,
+            side: BorderSide(color: themeData.border),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(themeData.pagerButtonRadius),
+            ),
           ),
-          backgroundColor: themeData.surface.withValues(alpha: 0.92),
-          foregroundColor: themeData.footerText,
-          side: BorderSide(color: themeData.border),
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(
-              themeData.pagerButtonRadius + 4,
+        ),
+      ),
+    );
+  }
+}
+
+class _DataGridGroupSection<T> {
+  const _DataGridGroupSection({
+    required this.key,
+    required this.label,
+    required this.rows,
+    required this.isExpanded,
+    required this.preventCollapse,
+    required this.sortValue,
+  });
+
+  final Object key;
+  final String label;
+  final List<T> rows;
+  final bool isExpanded;
+  final bool preventCollapse;
+  final Comparable<dynamic>? sortValue;
+}
+
+class _DataGridGroupedRow<T> {
+  const _DataGridGroupedRow._({this.section, this.row});
+
+  factory _DataGridGroupedRow.header(_DataGridGroupSection<T> section) {
+    return _DataGridGroupedRow<T>._(section: section);
+  }
+
+  factory _DataGridGroupedRow.row(T row) {
+    return _DataGridGroupedRow<T>._(row: row);
+  }
+
+  final _DataGridGroupSection<T>? section;
+  final T? row;
+}
+
+class _GroupHeaderRow extends StatelessWidget {
+  final DataGridIcons icons;
+  final double badgeRadius;
+
+  const _GroupHeaderRow({
+    required this.badgeRadius,
+    required this.icons,
+    required this.label,
+    required this.rowCount,
+    required this.isExpanded,
+    required this.canCollapse,
+    required this.height,
+    required this.width,
+    required this.backgroundColor,
+    required this.borderColor,
+    required this.textColor,
+    required this.onToggle,
+  });
+
+  final String label;
+  final int rowCount;
+  final bool isExpanded;
+  final bool canCollapse;
+  final double height;
+  final double width;
+  final Color backgroundColor;
+  final Color borderColor;
+  final Color textColor;
+  final VoidCallback onToggle;
+
+  @override
+  Widget build(BuildContext context) {
+    final Color iconColor = canCollapse
+        ? textColor
+        : textColor.withValues(alpha: 0.55);
+    return SizedBox(
+      width: width,
+      height: height,
+      child: Material(
+        color: backgroundColor,
+        child: InkWell(
+          onTap: canCollapse ? onToggle : null,
+          hoverColor: textColor.withValues(alpha: 0.08),
+          focusColor: textColor.withValues(alpha: 0.10),
+          splashColor: textColor.withValues(alpha: 0.12),
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              border: Border(
+                top: BorderSide(color: borderColor),
+                bottom: BorderSide(color: borderColor),
+              ),
+            ),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 8),
+              child: Row(
+                children: <Widget>[
+                  DecoratedBox(
+                    decoration: BoxDecoration(
+                      color: iconColor.withValues(alpha: 0.12),
+                      borderRadius: BorderRadius.circular(6),
+                      border: Border.all(
+                        color: iconColor.withValues(alpha: 0.18),
+                      ),
+                    ),
+                    child: SizedBox(
+                      width: 22,
+                      height: 22,
+                      child: Icon(
+                        isExpanded ? icons.expanded : icons.collapsed,
+                        size: 18,
+                        color: iconColor,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  DecoratedBox(
+                    decoration: BoxDecoration(
+                      color: textColor.withValues(alpha: 0.10),
+                      borderRadius: BorderRadius.circular(badgeRadius),
+                    ),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 7,
+                        vertical: 2,
+                      ),
+                      child: Text(
+                        '$rowCount',
+                        style: Theme.of(context).textTheme.labelMedium
+                            ?.copyWith(
+                              color: textColor.withValues(alpha: 0.82),
+                              fontWeight: FontWeight.w800,
+                            ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      label,
+                      overflow: TextOverflow.ellipsis,
+                      style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                        color: textColor,
+                        fontWeight: FontWeight.w900,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
             ),
           ),
         ),
@@ -3630,7 +4757,9 @@ class _ColumnSettingsFloatingButton extends StatelessWidget {
 }
 
 class _ColumnSettingsRow extends StatelessWidget {
+  final String requiredLabel;
   const _ColumnSettingsRow({
+    required this.requiredLabel,
     required this.label,
     required this.isVisible,
     required this.hideable,
@@ -3669,11 +4798,11 @@ class _ColumnSettingsRow extends StatelessWidget {
       color: Colors.transparent,
       child: InkWell(
         onTap: enabled ? () => onChanged?.call(!isVisible) : null,
-        borderRadius: BorderRadius.circular(20),
+        borderRadius: BorderRadius.circular(themeData.pagerButtonRadius),
         child: Ink(
           decoration: BoxDecoration(
             color: backgroundColor,
-            borderRadius: BorderRadius.circular(20),
+            borderRadius: BorderRadius.circular(themeData.pagerButtonRadius),
             border: Border.all(color: borderColor),
           ),
           padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
@@ -3711,7 +4840,8 @@ class _ColumnSettingsRow extends StatelessWidget {
                         ),
                         if (!hideable)
                           _ColumnSettingsPill(
-                            label: 'Required',
+                            badgeRadius: themeData.badgeRadius,
+                            label: requiredLabel,
                             color: themeData.border,
                             foregroundColor: themeData.footerText,
                           ),
@@ -3731,7 +4861,10 @@ class _ColumnSettingsRow extends StatelessWidget {
 }
 
 class _ColumnSettingsPill extends StatelessWidget {
+  final double badgeRadius;
+
   const _ColumnSettingsPill({
+    required this.badgeRadius,
     required this.label,
     required this.color,
     required this.foregroundColor,
@@ -3747,7 +4880,7 @@ class _ColumnSettingsPill extends StatelessWidget {
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
       decoration: BoxDecoration(
         color: color.withValues(alpha: 0.12),
-        borderRadius: BorderRadius.circular(999),
+        borderRadius: BorderRadius.circular(badgeRadius),
         border: Border.all(color: color.withValues(alpha: 0.22)),
       ),
       child: Text(
@@ -3760,6 +4893,16 @@ class _ColumnSettingsPill extends StatelessWidget {
       ),
     );
   }
+}
+
+Color? _filledButtonForeground(
+  BuildContext context,
+  DataGridThemeData themeData,
+) {
+  final style = FilledButtonTheme.of(context).style;
+  return style?.backgroundBuilder == null
+      ? themeData.filledControlForeground
+      : null;
 }
 
 class _PagerButton extends StatelessWidget {

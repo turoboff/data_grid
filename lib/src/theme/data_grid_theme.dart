@@ -4,10 +4,44 @@ import 'package:flutter/material.dart';
 
 import '../models/grid_types.dart';
 
+@immutable
+class DataGridIcons {
+  const DataGridIcons({
+    this.settings = Icons.tune_rounded,
+    this.columns = Icons.view_column_rounded,
+    this.drag = Icons.drag_indicator_rounded,
+    this.locked = Icons.lock_outline_rounded,
+    this.close = Icons.close_rounded,
+    this.error = Icons.error_outline_rounded,
+    this.ascending = Icons.arrow_upward_rounded,
+    this.descending = Icons.arrow_downward_rounded,
+    this.unsorted = Icons.unfold_more_rounded,
+    this.previous = Icons.chevron_left,
+    this.next = Icons.chevron_right,
+    this.expanded = Icons.keyboard_arrow_down_rounded,
+    this.collapsed = Icons.keyboard_arrow_right_rounded,
+  });
+
+  final IconData settings;
+  final IconData columns;
+  final IconData drag;
+  final IconData locked;
+  final IconData close;
+  final IconData error;
+  final IconData ascending;
+  final IconData descending;
+  final IconData unsorted;
+  final IconData previous;
+  final IconData next;
+  final IconData expanded;
+  final IconData collapsed;
+}
+
 /// Public theme data for styling the data grid.
 @immutable
 class DataGridThemeData extends ThemeExtension<DataGridThemeData> {
   const DataGridThemeData({
+    this.icons = const DataGridIcons(),
     required this.brightness,
     required this.surface,
     required this.surfaceMuted,
@@ -146,12 +180,12 @@ class DataGridThemeData extends ThemeExtension<DataGridThemeData> {
       selectionIndicator: scheme.primary,
       checkboxCheckColor: scheme.onPrimary,
       filledControlForeground: scheme.onPrimary,
-      compactHeaderHeight: 36,
-      standardHeaderHeight: 42,
-      comfortableHeaderHeight: 56,
-      compactRowHeight: 40,
-      standardRowHeight: 46,
-      comfortableRowHeight: 60,
+      compactHeaderHeight: 24,
+      standardHeaderHeight: 30,
+      comfortableHeaderHeight: 42,
+      compactRowHeight: 26,
+      standardRowHeight: 32,
+      comfortableRowHeight: 44,
       selectionColumnWidth: 56,
       supplementaryRowHeight: 44,
       summaryRowHeight: 48,
@@ -198,6 +232,7 @@ class DataGridThemeData extends ThemeExtension<DataGridThemeData> {
   final Color hoverRow;
   final Color summaryRow;
   final Color border;
+  final DataGridIcons icons;
   final Color headerText;
   final Color footerText;
   final Color muted;
@@ -274,6 +309,7 @@ class DataGridThemeData extends ThemeExtension<DataGridThemeData> {
     Color? hoverRow,
     Color? summaryRow,
     Color? border,
+    DataGridIcons? icons,
     Color? headerText,
     Color? footerText,
     Color? muted,
@@ -337,6 +373,7 @@ class DataGridThemeData extends ThemeExtension<DataGridThemeData> {
       hoverRow: hoverRow ?? this.hoverRow,
       summaryRow: summaryRow ?? this.summaryRow,
       border: border ?? this.border,
+      icons: icons ?? this.icons,
       headerText: headerText ?? this.headerText,
       footerText: footerText ?? this.footerText,
       muted: muted ?? this.muted,
@@ -423,6 +460,7 @@ class DataGridThemeData extends ThemeExtension<DataGridThemeData> {
       hoverRow: Color.lerp(hoverRow, other.hoverRow, t)!,
       summaryRow: Color.lerp(summaryRow, other.summaryRow, t)!,
       border: Color.lerp(border, other.border, t)!,
+      icons: t < 0.5 ? icons : other.icons,
       headerText: Color.lerp(headerText, other.headerText, t)!,
       footerText: Color.lerp(footerText, other.footerText, t)!,
       muted: Color.lerp(muted, other.muted, t)!,

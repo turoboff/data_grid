@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
+// ignore_for_file: unused_element, unused_element_parameter, unused_field
+
 import 'package:data_grid/data_grid.dart';
 import 'package:flutter/material.dart';
 
@@ -2001,24 +2003,27 @@ class _PrimaryCell extends StatelessWidget {
     final TextStyle? subtitleStyle = Theme.of(
       context,
     ).textTheme.bodySmall?.copyWith(color: _showcaseMutedText(context));
-    return Column(
-      mainAxisAlignment: MainAxisAlignment.center,
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: <Widget>[
-        _SelectableCellText(
-          title,
-          style: titleStyle,
-          maxLines: 1,
-          highlightQuery: highlightQuery,
-        ),
-        const SizedBox(height: 2),
-        _SelectableCellText(
-          subtitle,
-          style: subtitleStyle,
-          maxLines: 1,
-          highlightQuery: highlightQuery,
-        ),
-      ],
+    return FittedBox(
+      fit: BoxFit.scaleDown,
+      alignment: Alignment.centerLeft,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          _SelectableCellText(
+            title,
+            style: titleStyle,
+            maxLines: 1,
+            highlightQuery: highlightQuery,
+          ),
+          _SelectableCellText(
+            subtitle,
+            style: subtitleStyle,
+            maxLines: 1,
+            highlightQuery: highlightQuery,
+          ),
+        ],
+      ),
     );
   }
 }
@@ -2124,11 +2129,11 @@ class _SelectableCellText extends StatelessWidget {
               highlightStyle ??
               style?.copyWith(
                 fontWeight: FontWeight.w800,
-                backgroundColor: const Color(0xFFFFF3B0),
+                backgroundColor: const Color(0xFFFFE066),
               ) ??
               const TextStyle(
                 fontWeight: FontWeight.w800,
-                backgroundColor: Color(0xFFFFF3B0),
+                backgroundColor: Color(0xFFFFE066),
               ),
         ),
       ),

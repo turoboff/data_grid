@@ -29,6 +29,18 @@ class DataGridHotkeyPayload<T> {
   final int? columnIndex;
 }
 
+/// Payload passed when type-to-go needs more rows from an external source.
+class DataGridTypeToGoMiss<T> {
+  /// Creates a payload for a type-to-go query that was not found locally.
+  const DataGridTypeToGoMiss({required this.query, required this.columns});
+
+  /// Buffered type-to-go query.
+  final String query;
+
+  /// Columns searched by type-to-go.
+  final List<DataGridColumn<T>> columns;
+}
+
 /// Describes a completed inline edit before it is persisted by the consumer.
 class DataGridEditCommit<T> {
   /// Creates an edit commit payload.

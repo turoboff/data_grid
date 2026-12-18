@@ -10,9 +10,12 @@ class DataGridColumn<T> {
     required this.label,
     required this.width,
     required this.cellBuilder,
+    this.cellBackgroundColor,
     this.sortValue,
     this.editorText,
     this.editorTextStyle,
+    this.typeToGoText,
+    this.typeToGoTextStyle,
     this.headerBuilder,
     this.summaryBuilder,
     this.extraCellBuilder,
@@ -85,11 +88,20 @@ class DataGridColumn<T> {
   /// Builds the display cell for this column.
   final DataGridCellBuilder<T> cellBuilder;
 
+  /// Optional background color for a single display cell.
+  final DataGridCellBackgroundColor<T>? cellBackgroundColor;
+
   /// Resolves the starting editor value for inline editing.
   final DataGridCellTextValue<T>? editorText;
 
   /// Customizes the inline editor text style.
   final DataGridCellTextStyle<T>? editorTextStyle;
+
+  /// Optional display text used when type-to-go renders a highlighted match.
+  final DataGridCellTextValue<T>? typeToGoText;
+
+  /// Optional display text style used by type-to-go highlighted matches.
+  final DataGridCellTextStyle<T>? typeToGoTextStyle;
 
   /// Optional custom header widget builder.
   final Widget Function(BuildContext context, DataGridColumn<T> column)?
